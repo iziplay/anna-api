@@ -26,6 +26,29 @@ import (
 	"gorm.io/plugin/opentelemetry/tracing"
 )
 
+const (
+	syncInterval       = 24 * time.Hour
+	syncRetryBaseDelay = time.Minute
+	syncRetryMaxDelay  = time.Hour
+)
+
+// syncFailureBackoff returns the delay before retrying a failed sync,
+// doubling on each consecutive failure up to syncRetryMaxDelay.
+func syncFailureBackoff(consecutiveFailures int) time.Duration {
+	if consecutiveFailures <= 0 {
+		return 0
+	}
+
+	delay := syncRetryBaseDelay
+	for i := 1; i < consecutiveFailures; i++ {
+		delay *= 2
+		if delay >= syncRetryMaxDelay {
+			return syncRetryMaxDelay
+		}
+	}
+	return delay
+}
+
 func init() {
 	database.Ping()
 }
@@ -135,6 +158,8 @@ func main() {
 
 	go database.ComputeAndCacheStats(false)
 
+	consecutiveFailures := 0
+
 	for {
 		ctx := context.Background()
 
@@ -146,7 +171,12 @@ func main() {
 			os.Exit(1)
 		} else {
 			if lastSync != nil {
-				sleepDuration = time.Until(lastSync.Date.Add(24 * time.Hour))
+				sleepDuration = time.Until(lastSync.Date.Add(syncInterval))
+			}
+
+			// Apply exponential backoff after failed syncs so we don't busy-loop.
+			if retryDelay := syncFailureBackoff(consecutiveFailures); retryDelay > sleepDuration {
+				sleepDuration = retryDelay
 			}
 
 			// If sleep duration is negative or very small, sync immediately
@@ -160,7 +190,10 @@ func main() {
 
 		// Perform sync
 		if err := sync.Sync(ctx); err != nil {
-			slog.Error("Sync failed", "error", err)
+			consecutiveFailures++
+			slog.Error("Sync failed", "error", err, "consecutive_failures", consecutiveFailures)
+		} else {
+			consecutiveFailures = 0
 		}
 	}
 }
