@@ -41,7 +41,8 @@ steps:
   when:
     event:
       - push
-      - tag
+    branch:
+      - main
 
 - name: Update chart anna
   image: florianhj/drone-auto-pr:1.0.6
@@ -59,4 +60,5 @@ steps:
   when:
     event:
       - push
-      - tag
+    branch:
+      - main
