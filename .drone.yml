@@ -1,4 +1,3 @@
-
 kind: pipeline
 type: kubernetes
 name: default
@@ -8,6 +7,19 @@ steps:
   image: golang:1.25
   commands:
     - go test ./...
+
+- name: anna-docker-build
+  image: plugins/docker
+  settings:
+    registry: rg.fr-par.scw.cloud/iziplay
+    repo: rg.fr-par.scw.cloud/iziplay/anna
+    tag: ${DRONE_COMMIT}
+    dockerfile: Dockerfile
+    dry_run: true
+  privileged: true
+  when:
+    event:
+      - pull_request
 
 - name: anna-docker-push
   image: plugins/docker
@@ -26,6 +38,10 @@ steps:
     DOCKER_PASSWORD:
       from_secret: docker_password
   privileged: true
+  when:
+    event:
+      - push
+      - tag
 
 - name: Update chart anna
   image: florianhj/drone-auto-pr:1.0.6
@@ -40,3 +56,7 @@ steps:
     files:
       - 'random/anna-api/values.yaml'
     message: 'chore: update anna version'
+  when:
+    event:
+      - push
+      - tag
