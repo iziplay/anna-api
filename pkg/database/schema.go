@@ -61,3 +61,24 @@ type Synchronization struct {
 	Base     string    // the database used for this sync, e.g.: "aa_derived_mirror_metadata_20240612.torrent"
 	Complete bool
 }
+
+type TarIndex struct {
+	Model
+
+	BTIH       string `gorm:"primaryKey;size:40"`
+	TarPath    string `gorm:"primaryKey"`
+	TarSize    int64
+	NextOffset int64
+	Complete   bool
+}
+
+type TarIndexMember struct {
+	Model
+
+	BTIH       string `gorm:"primaryKey;size:40;index:idx_tar_index_member_base,priority:1"`
+	TarPath    string `gorm:"primaryKey;index:idx_tar_index_member_base,priority:2"`
+	MemberPath string `gorm:"primaryKey"`
+	MemberBase string `gorm:"index:idx_tar_index_member_base,priority:3"`
+	Offset     int64
+	Size       int64
+}

@@ -6,18 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strings"
 )
 
 var errTarMemberNotFound = errors.New("tar member not found")
-
-// tarMember describes a regular file stored inside a tar archive.
-type tarMember struct {
-	Name   string
-	Offset int64 // Offset of the file contents relative to the start of the tar archive.
-	Size   int64
-}
 
 // tarMemberMatcher matches tar member paths against the expected path derived
 // from a record's server_path.
@@ -59,6 +53,31 @@ func (m tarMemberMatcher) Match(memberPath string) bool {
 	return false
 }
 
+func (m tarMemberMatcher) Candidates() []string {
+	return append([]string(nil), m.candidates...)
+}
+
+func (m tarMemberMatcher) BaseNames() []string {
+	bases := make([]string, 0, len(m.candidates))
+	for _, candidate := range m.candidates {
+		base := path.Base(candidate)
+		if base == "" || base == "." || base == "/" {
+			continue
+		}
+		found := false
+		for _, existing := range bases {
+			if existing == base {
+				found = true
+				break
+			}
+		}
+		if !found {
+			bases = append(bases, base)
+		}
+	}
+	return bases
+}
+
 func normalizeTarPath(p string) string {
 	p = strings.ReplaceAll(p, "\\", "/")
 	p = strings.TrimLeft(p, "/")
@@ -72,12 +91,32 @@ func normalizeTarPath(p string) string {
 	return strings.TrimPrefix(p, "/")
 }
 
-// findTarMember scans tar headers using archive/tar over the seekable reader.
+type tarScanResult struct {
+	Member     *tarMember
+	Members    []TarIndexMember
+	NextOffset int64
+	Complete   bool
+}
+
+// scanTar scans tar headers using archive/tar over the seekable reader.
 // archive/tar uses Seek to skip member payloads when the reader implements
 // io.Seeker, so only headers (and metadata/trailer bytes) are read instead of
 // streaming the whole archive.
-func findTarMember(ctx context.Context, r io.ReadSeeker, match func(string) bool) (*tarMember, error) {
+func scanTar(ctx context.Context, r io.ReadSeeker, startOffset int64, match func(string) bool) (*tarScanResult, error) {
+	archiveSize, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to determine tar archive size: %w", err)
+	}
+	if archiveSize < 0 || startOffset < 0 || startOffset > archiveSize {
+		return nil, fmt.Errorf("invalid tar scan offset %d for archive size %d", startOffset, archiveSize)
+	}
+	if _, err := r.Seek(startOffset, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to tar offset %d: %w", startOffset, err)
+	}
+
 	tr := tar.NewReader(r)
+	result := &tarScanResult{NextOffset: startOffset}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -86,25 +125,18 @@ func findTarMember(ctx context.Context, r io.ReadSeeker, match func(string) bool
 		hdr, err := tr.Next()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil, errTarMemberNotFound
+				result.Complete = true
+				result.NextOffset = archiveSize
+				return result, nil
 			}
 			if !errors.Is(err, tar.ErrInsecurePath) || hdr == nil {
 				return nil, fmt.Errorf("failed to read tar header: %w", err)
 			}
 		}
 
-		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeRegA, tar.TypeCont:
-		default:
-			continue
-		}
-		if !match(hdr.Name) {
-			continue
-		}
 		if hdr.Size < 0 {
 			return nil, fmt.Errorf("tar member %s has invalid size %d", hdr.Name, hdr.Size)
 		}
-
 		offset, err := r.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return nil, fmt.Errorf("failed to determine tar member offset: %w", err)
@@ -112,6 +144,52 @@ func findTarMember(ctx context.Context, r io.ReadSeeker, match func(string) bool
 		if offset < 0 {
 			return nil, fmt.Errorf("tar member %s has invalid offset %d", hdr.Name, offset)
 		}
-		return &tarMember{Name: hdr.Name, Offset: offset, Size: hdr.Size}, nil
+		paddedSize, ok := paddedTarSize(hdr.Size)
+		if !ok {
+			return nil, fmt.Errorf("tar member %s size overflows", hdr.Name)
+		}
+		nextOffset := offset + paddedSize
+		if nextOffset < offset || nextOffset > archiveSize {
+			return nil, fmt.Errorf("tar member %s extends beyond archive", hdr.Name)
+		}
+		result.NextOffset = nextOffset
+
+		switch hdr.Typeflag {
+		case tar.TypeReg, tar.TypeRegA, tar.TypeCont:
+		default:
+			continue
+		}
+
+		name := normalizeTarPath(hdr.Name)
+		if name == "" {
+			continue
+		}
+		result.Members = append(result.Members, TarIndexMember{Name: name, Offset: offset, Size: hdr.Size})
+		if match(name) {
+			result.Member = &result.Members[len(result.Members)-1]
+			return result, nil
+		}
 	}
 }
+
+// findTarMember scans tar headers from the beginning and returns the first
+// regular file matched by match.
+func findTarMember(ctx context.Context, r io.ReadSeeker, match func(string) bool) (*tarMember, error) {
+	result, err := scanTar(ctx, r, 0, match)
+	if err != nil {
+		return nil, err
+	}
+	if result.Member == nil {
+		return nil, errTarMemberNotFound
+	}
+	return result.Member, nil
+}
+
+func paddedTarSize(size int64) (int64, bool) {
+	if size < 0 || size > math.MaxInt64-(tarBlockSize-1) {
+		return 0, false
+	}
+	return (size + tarBlockSize - 1) / tarBlockSize * tarBlockSize, true
+}
+
+const tarBlockSize = 512
