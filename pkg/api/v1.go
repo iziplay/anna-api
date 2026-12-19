@@ -57,6 +57,13 @@ type DownloadsOutput struct {
 	}
 }
 
+type TorrentsOutput struct {
+	Body struct {
+		Total   int                `json:"total"`
+		Results []database.Torrent `json:"results"`
+	}
+}
+
 // SSE event types for download progress streaming
 type DownloadProgressSSE anna.DownloadProgressEvent
 
@@ -197,6 +204,25 @@ func Setup(api huma.API) {
 		status := anna.GetDownloadStatus(filename)
 		resp := &DownloadStatusOutput{}
 		resp.Body.Status = status
+		return resp, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "ListTorrents",
+		Method:      "GET",
+		Path:        "/v1/torrents",
+		Summary:     "List torrents",
+		Description: "List all torrents stored in the database",
+		Tags:        []string{"Torrents"},
+	}, func(ctx context.Context, input *struct{}) (*TorrentsOutput, error) {
+		torrents, err := database.ListTorrents(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to list torrents", err)
+		}
+
+		resp := &TorrentsOutput{}
+		resp.Body.Total = len(torrents)
+		resp.Body.Results = torrents
 		return resp, nil
 	})
 
