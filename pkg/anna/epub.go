@@ -1,7 +1,9 @@
 package anna
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +27,9 @@ const (
 	DownloadStatusNotStarted  DownloadStatus = "NOT_STARTED"
 	DownloadStatusDownloading DownloadStatus = "DOWNLOADING"
 	DownloadStatusDownloaded  DownloadStatus = "DOWNLOADED"
+
+	tarReadAheadDuringScan = 1
+	maxTarReadAhead        = 8 << 20 // 8 MiB
 )
 
 type DownloadStatus string
@@ -245,20 +250,12 @@ func downloadFileInternal(ctx context.Context, magnetLink, serverPath, torrentNa
 	// The server_path contains a server-side prefix (e.g., "g5/zlib1/zlib1/")
 	// followed by the torrent directory name and the file within it.
 	// We extract the path starting from the torrent base name.
-	baseName := strings.TrimSuffix(torrentName, ".torrent")
-
-	var searchPath string
-	if idx := strings.Index(serverPath, baseName); idx >= 0 {
-		searchPath = serverPath[idx:]
-	} else {
-		// Fallback: use the last path component
-		parts := strings.Split(serverPath, "/")
-		searchPath = parts[len(parts)-1]
-	}
+	searchPath := buildSearchPath(serverPath, torrentName)
 
 	slog.Info("Looking for file in torrent", "searchPath", searchPath)
 
-	// Find the matching file in the torrent
+	// Find the matching direct file in the torrent first, preserving the
+	// existing behavior for non-tar torrents.
 	var targetFile *torrent.File
 	for _, file := range t.Files() {
 		if file.Path() == searchPath || strings.HasSuffix(file.Path(), "/"+searchPath) {
@@ -267,54 +264,186 @@ func downloadFileInternal(ctx context.Context, magnetLink, serverPath, torrentNa
 		}
 	}
 
-	if targetFile == nil {
-		return nil, fmt.Errorf("file not found in torrent: %s", searchPath)
-	}
+	if targetFile != nil {
+		slog.Info("Found file in torrent, downloading", "path", targetFile.Path(), "size", targetFile.Length())
 
-	slog.Info("Found file in torrent, downloading", "path", targetFile.Path(), "size", targetFile.Length())
+		// Download only this file with highest priority
+		targetFile.Download()
+		tracker.update(0, targetFile.Length())
 
-	// Download only this file with highest priority
-	targetFile.Download()
-	tracker.update(0, targetFile.Length())
-
-	// Wait for download to complete
-	for targetFile.BytesCompleted() < targetFile.Length() {
-		tracker.update(targetFile.BytesCompleted(), targetFile.Length())
-		slog.Debug("Downloading file", "completed", targetFile.BytesCompleted(), "total", targetFile.Length())
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			time.Sleep(500 * time.Millisecond)
-		}
-	}
-	tracker.update(targetFile.Length(), targetFile.Length())
-
-	slog.Info("File downloaded, reading contents", "path", targetFile.Path())
-
-	reader := targetFile.NewReader()
-	defer reader.Close()
-
-	// We use a LimitReader because sometimes the torrent reader might read slightly past the file boundary
-	// into padding bytes if the file ends in the middle of a piece.
-	data, err := io.ReadAll(io.LimitReader(reader, targetFile.Length()))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read file: %w", err)
-	}
-	slog.Info("File read into memory", "size", len(data))
-
-	if EpubStorageDir != "" {
-		if err := os.MkdirAll(EpubStorageDir, 0755); err != nil {
-			slog.Warn("Failed to create storage directory", "dir", EpubStorageDir, "error", err)
-		} else {
-			path := filepath.Join(EpubStorageDir, outputFilename)
-			if err := os.WriteFile(path, data, 0644); err != nil {
-				slog.Warn("Failed to write file to storage", "path", path, "error", err)
-			} else {
-				slog.Info("File saved to storage", "path", path, "size", len(data))
+		// Wait for download to complete
+		for targetFile.BytesCompleted() < targetFile.Length() {
+			tracker.update(targetFile.BytesCompleted(), targetFile.Length())
+			slog.Debug("Downloading file", "completed", targetFile.BytesCompleted(), "total", targetFile.Length())
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+				time.Sleep(500 * time.Millisecond)
 			}
 		}
+		tracker.update(targetFile.Length(), targetFile.Length())
+
+		slog.Info("File downloaded, reading contents", "path", targetFile.Path())
+
+		reader := targetFile.NewReader()
+		defer reader.Close()
+		reader.SetContext(ctx)
+
+		// We use a LimitReader because sometimes the torrent reader might read slightly past the file boundary
+		// into padding bytes if the file ends in the middle of a piece.
+		data, err := io.ReadAll(io.LimitReader(reader, targetFile.Length()))
+		if err != nil {
+			return nil, fmt.Errorf("failed to read file: %w", err)
+		}
+		slog.Info("File read into memory", "size", len(data))
+
+		saveEpubData(outputFilename, data)
+		return data, nil
 	}
 
+	// No direct file matched. Some torrents (e.g. zlib2 pilimi archives) contain
+	// a single huge .tar file with the actual books packed inside. Scan the tar
+	// headers by offset and only download the pieces needed for the matching
+	// member, never the entire archive.
+	matcher := newTarMemberMatcher(searchPath, serverPath)
+	for _, file := range t.Files() {
+		if !isTarFile(file.Path()) {
+			continue
+		}
+		slog.Info("Looking for file inside tar archive", "tar", file.Path(), "size", file.Length())
+		data, err := downloadFromTarFile(ctx, file, matcher, tracker, outputFilename)
+		if err == nil {
+			return data, nil
+		}
+		if errors.Is(err, errTarMemberNotFound) {
+			continue
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+
+	return nil, fmt.Errorf("file not found in torrent: %s", searchPath)
+}
+
+func buildSearchPath(serverPath, torrentName string) string {
+	baseName := strings.TrimSuffix(torrentName, ".torrent")
+	if idx := strings.Index(serverPath, baseName); idx >= 0 {
+		return serverPath[idx:]
+	}
+	parts := strings.Split(serverPath, "/")
+	return parts[len(parts)-1]
+}
+
+func isTarFile(filePath string) bool {
+	return strings.HasSuffix(strings.ToLower(filePath), ".tar")
+}
+
+func downloadFromTarFile(ctx context.Context, tarFile *torrent.File, matcher tarMemberMatcher, tracker *downloadTracker, outputFilename string) ([]byte, error) {
+	reader := tarFile.NewReader()
+	defer reader.Close()
+	reader.SetContext(ctx)
+	// During header scanning only prioritize the piece containing the header,
+	// not adjacent payload pieces.
+	reader.SetReadahead(tarReadAheadDuringScan)
+
+	member, err := findTarMember(ctx, reader, matcher.Match)
+	if err != nil {
+		return nil, err
+	}
+
+	if member.Offset < 0 || member.Size < 0 || member.Offset > tarFile.Length() || member.Size > tarFile.Length()-member.Offset {
+		return nil, fmt.Errorf("tar member %s is outside archive bounds", member.Name)
+	}
+
+	slog.Info("Found file in tar archive, downloading",
+		"tar", tarFile.Path(),
+		"member", member.Name,
+		"offset", member.Offset,
+		"size", member.Size)
+
+	if _, err := reader.Seek(member.Offset, io.SeekStart); err != nil {
+		return nil, fmt.Errorf("failed to seek to tar member %s: %w", member.Name, err)
+	}
+
+	readAhead := int64(maxTarReadAhead)
+	if member.Size < readAhead {
+		readAhead = member.Size
+	}
+	if readAhead < 1 {
+		readAhead = 1
+	}
+	reader.SetReadahead(readAhead)
+
+	data, err := readTarMemberData(ctx, reader, member.Size, tracker)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read tar member %s: %w", member.Name, err)
+	}
+
+	slog.Info("Tar member read into memory", "member", member.Name, "size", len(data))
+	saveEpubData(outputFilename, data)
 	return data, nil
+}
+
+func readTarMemberData(ctx context.Context, reader io.Reader, size int64, tracker *downloadTracker) ([]byte, error) {
+	if size < 0 {
+		return nil, fmt.Errorf("invalid member size: %d", size)
+	}
+	if size == 0 {
+		tracker.update(0, 0)
+		return []byte{}, nil
+	}
+
+	tracker.update(0, size)
+	var buf bytes.Buffer
+	chunk := make([]byte, 256*1024)
+	var read int64
+
+	for read < size {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		want := int64(len(chunk))
+		if remaining := size - read; remaining < want {
+			want = remaining
+		}
+		n, err := reader.Read(chunk[:want])
+		if n > 0 {
+			read += int64(n)
+			buf.Write(chunk[:n])
+			tracker.update(read, size)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				if read == size {
+					break
+				}
+				return nil, fmt.Errorf("unexpected end of member data after %d of %d bytes", read, size)
+			}
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
+	tracker.update(size, size)
+	return buf.Bytes(), nil
+}
+
+func saveEpubData(outputFilename string, data []byte) {
+	if EpubStorageDir == "" {
+		return
+	}
+	if err := os.MkdirAll(EpubStorageDir, 0755); err != nil {
+		slog.Warn("Failed to create storage directory", "dir", EpubStorageDir, "error", err)
+		return
+	}
+	path := filepath.Join(EpubStorageDir, outputFilename)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		slog.Warn("Failed to write file to storage", "path", path, "error", err)
+	} else {
+		slog.Info("File saved to storage", "path", path, "size", len(data))
+	}
 }

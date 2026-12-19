@@ -15,20 +15,26 @@ type FileProgress struct {
 
 // SyncStats holds the current sync progress information
 type SyncStats struct {
-	mu        sync.RWMutex
 	IsRunning bool           `json:"isRunning"`
 	Base      string         `json:"base"`
 	Files     []FileProgress `json:"files"`
 }
 
-var stats *SyncStats = &SyncStats{}
+var (
+	statsMu sync.RWMutex
+	stats   = &SyncStats{}
+)
 
 // GetStats returns a copy of current sync stats
 func GetStats() SyncStats {
-	stats.mu.RLock()
-	defer stats.mu.RUnlock()
+	statsMu.RLock()
+	defer statsMu.RUnlock()
 
-	return *stats
+	out := *stats
+	if len(stats.Files) > 0 {
+		out.Files = append([]FileProgress(nil), stats.Files...)
+	}
+	return out
 }
 
 // GetStatsInstance returns the stats instance for updating
@@ -38,8 +44,8 @@ func GetStatsInstance() *SyncStats {
 
 // StartSync initializes sync statistics
 func (s *SyncStats) StartSync(base string, files []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	statsMu.Lock()
+	defer statsMu.Unlock()
 
 	s.IsRunning = true
 	s.Base = base
@@ -55,8 +61,8 @@ func (s *SyncStats) StartSync(base string, files []string) {
 
 // UpdateFileDownload updates download progress for a file
 func (s *SyncStats) UpdateFileDownload(index int, percent float64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	statsMu.Lock()
+	defer statsMu.Unlock()
 
 	if index >= 0 && index < len(s.Files) {
 		s.Files[index].Downloaded = percent
@@ -65,8 +71,8 @@ func (s *SyncStats) UpdateFileDownload(index int, percent float64) {
 
 // UpdateFileProcessed updates processing progress for a file
 func (s *SyncStats) UpdateFileProcessed(index int, percent float64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	statsMu.Lock()
+	defer statsMu.Unlock()
 
 	if index >= 0 && index < len(s.Files) {
 		s.Files[index].Processed = percent
@@ -75,8 +81,8 @@ func (s *SyncStats) UpdateFileProcessed(index int, percent float64) {
 
 // EndSync marks the sync as completed and refreshes the stats cache
 func (s *SyncStats) EndSync() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	statsMu.Lock()
+	defer statsMu.Unlock()
 
 	s.IsRunning = false
 	s.Base = ""
