@@ -160,6 +160,15 @@ func UpsertTorrents(ctx context.Context, torrents []anna.TorrentsResponse) error
 	return nil
 }
 
+// ListTorrents returns all torrents stored in the database.
+func ListTorrents(ctx context.Context) ([]Torrent, error) {
+	torrents := []Torrent{}
+	if err := DB.WithContext(ctx).Find(&torrents).Error; err != nil {
+		return nil, fmt.Errorf("failed to list torrents: %w", err)
+	}
+	return torrents, nil
+}
+
 // sanitizeString removes null bytes which PostgreSQL rejects in text fields
 func sanitizeString(s string) string {
 	return strings.ReplaceAll(s, "\x00", "")
