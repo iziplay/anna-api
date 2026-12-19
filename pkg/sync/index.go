@@ -127,14 +127,14 @@ func (*annaProcessor) Stats(ctx context.Context, filePath string, statsType anna
 	statsInstance := GetStatsInstance()
 	var fileIndex int = -1
 
-	statsInstance.mu.RLock()
+	statsMu.RLock()
 	for i, file := range statsInstance.Files {
 		if file.Name == filePath {
 			fileIndex = i
 			break
 		}
 	}
-	statsInstance.mu.RUnlock()
+	statsMu.RUnlock()
 
 	if fileIndex == -1 {
 		return
