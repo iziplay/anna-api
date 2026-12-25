@@ -195,6 +195,12 @@ func ListDownloadedFiles() ([]string, error) {
 // torrentName is the torrent display name (e.g., "pilimi-zlib-6160000-7229999.torrent").
 // outputFilename is the name of the file to be saved in the storage directory.
 func DownloadFile(ctx context.Context, magnetLink, serverPath, torrentName, outputFilename string) ([]byte, error) {
+	return DownloadFileWithBTIH(ctx, "", magnetLink, serverPath, torrentName, outputFilename)
+}
+
+// DownloadFileWithBTIH is like DownloadFile but associates the download with a
+// torrent BTIH so tar member offsets can be cached in the database.
+func DownloadFileWithBTIH(ctx context.Context, btih, magnetLink, serverPath, torrentName, outputFilename string) ([]byte, error) {
 	// 1. Check if file exists in storage
 	if EpubStorageDir != "" {
 		path := filepath.Join(EpubStorageDir, outputFilename)
@@ -222,7 +228,7 @@ func DownloadFile(ctx context.Context, magnetLink, serverPath, torrentName, outp
 				return data, nil
 			}
 		}
-		return downloadFileInternal(ctx, magnetLink, serverPath, torrentName, outputFilename, tracker)
+		return downloadFileInternal(ctx, btih, magnetLink, serverPath, torrentName, outputFilename, tracker)
 	})
 
 	if err != nil {
@@ -231,7 +237,7 @@ func DownloadFile(ctx context.Context, magnetLink, serverPath, torrentName, outp
 	return v.([]byte), nil
 }
 
-func downloadFileInternal(ctx context.Context, magnetLink, serverPath, torrentName, outputFilename string, tracker *downloadTracker) ([]byte, error) {
+func downloadFileInternal(ctx context.Context, btih, magnetLink, serverPath, torrentName, outputFilename string, tracker *downloadTracker) ([]byte, error) {
 	t, err := client.AddMagnet(magnetLink)
 	if err != nil {
 		return nil, fmt.Errorf("failed to add magnet: %w", err)
@@ -312,7 +318,7 @@ func downloadFileInternal(ctx context.Context, magnetLink, serverPath, torrentNa
 			continue
 		}
 		slog.Info("Looking for file inside tar archive", "tar", file.Path(), "size", file.Length())
-		data, err := downloadFromTarFile(ctx, file, matcher, tracker, outputFilename)
+		data, err := downloadFromTarFile(ctx, btih, file, matcher, tracker, outputFilename)
 		if err == nil {
 			return data, nil
 		}
@@ -341,15 +347,18 @@ func isTarFile(filePath string) bool {
 	return strings.HasSuffix(strings.ToLower(filePath), ".tar")
 }
 
-func downloadFromTarFile(ctx context.Context, tarFile *torrent.File, matcher tarMemberMatcher, tracker *downloadTracker, outputFilename string) ([]byte, error) {
-	reader := tarFile.NewReader()
-	defer reader.Close()
-	reader.SetContext(ctx)
-	// During header scanning only prioritize the piece containing the header,
-	// not adjacent payload pieces.
-	reader.SetReadahead(tarReadAheadDuringScan)
+func downloadFromTarFile(ctx context.Context, btih string, tarFile *torrent.File, matcher tarMemberMatcher, tracker *downloadTracker, outputFilename string) ([]byte, error) {
+	tarPath := tarFile.Path()
+	open := func() (io.ReadSeeker, func(), error) {
+		r := tarFile.NewReader()
+		r.SetContext(ctx)
+		// During header scanning only prioritize the piece containing the header,
+		// not adjacent payload pieces.
+		r.SetReadahead(tarReadAheadDuringScan)
+		return r, func() { _ = r.Close() }, nil
+	}
 
-	member, err := findTarMember(ctx, reader, matcher.Match)
+	member, err := locateTarMember(ctx, getTarIndexStore(), btih, tarPath, tarFile.Length(), open, matcher)
 	if err != nil {
 		return nil, err
 	}
@@ -359,11 +368,14 @@ func downloadFromTarFile(ctx context.Context, tarFile *torrent.File, matcher tar
 	}
 
 	slog.Info("Found file in tar archive, downloading",
-		"tar", tarFile.Path(),
+		"tar", tarPath,
 		"member", member.Name,
 		"offset", member.Offset,
 		"size", member.Size)
 
+	reader := tarFile.NewReader()
+	defer reader.Close()
+	reader.SetContext(ctx)
 	if _, err := reader.Seek(member.Offset, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to seek to tar member %s: %w", member.Name, err)
 	}

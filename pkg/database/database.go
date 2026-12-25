@@ -96,6 +96,8 @@ func AutoMigrate() error {
 		&RecordClassification{},
 		&Synchronization{},
 		&Torrent{},
+		&TarIndex{},
+		&TarIndexMember{},
 	)
 
 	if err != nil {

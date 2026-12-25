@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/cors"
 	anna "github.com/iziplay/anna-api"
+	annacore "github.com/iziplay/anna-api/pkg/anna"
 	routing "github.com/iziplay/anna-api/pkg/api"
 	"github.com/iziplay/anna-api/pkg/database"
 	"github.com/iziplay/anna-api/pkg/sync"
@@ -155,6 +156,8 @@ func main() {
 		slog.Error("Failed to auto migrate", "error", err)
 		os.Exit(1)
 	}
+
+	annacore.SetTarIndexStore(database.NewTarIndexRepository(database.DB))
 
 	go database.ComputeAndCacheStats(false)
 

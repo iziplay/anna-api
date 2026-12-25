@@ -327,7 +327,7 @@ func Setup(api huma.API) {
 
 		bgCtx := context.WithoutCancel(ctx)
 		go func() {
-			if _, err := anna.DownloadFile(bgCtx, torrent.MagnetLink, info.ServerPath, torrent.DisplayName, filename); err != nil {
+			if _, err := anna.DownloadFileWithBTIH(bgCtx, torrent.BTIH, torrent.MagnetLink, info.ServerPath, torrent.DisplayName, filename); err != nil {
 				slog.Error("Failed to prefetch file", "id", input.ID, "error", err)
 			}
 		}()
@@ -357,7 +357,7 @@ func Setup(api huma.API) {
 		}
 
 		filename := fmt.Sprintf("%s.epub", strings.ReplaceAll(input.ID, ":", "_"))
-		data, err := anna.DownloadFile(context.WithoutCancel(ctx), torrent.MagnetLink, info.ServerPath, torrent.DisplayName, filename)
+		data, err := anna.DownloadFileWithBTIH(context.WithoutCancel(ctx), torrent.BTIH, torrent.MagnetLink, info.ServerPath, torrent.DisplayName, filename)
 		if err != nil {
 			return nil, huma.Error500InternalServerError("failed to download file", err)
 		}
