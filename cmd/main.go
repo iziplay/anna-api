@@ -15,6 +15,7 @@ import (
 	anna "github.com/iziplay/anna-api"
 	routing "github.com/iziplay/anna-api/pkg/api"
 	"github.com/iziplay/anna-api/pkg/database"
+	"github.com/iziplay/anna-api/pkg/observability"
 	"github.com/iziplay/anna-api/pkg/sync"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -107,6 +108,8 @@ func main() {
 		ExposedHeaders:   []string{"Server"},
 		AllowCredentials: false,
 	}))
+
+	router.Use(observability.ClientIPMiddleware)
 
 	addr := ":80"
 	if port, hasPort := os.LookupEnv("API_PORT"); hasPort {
