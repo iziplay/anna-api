@@ -1,0 +1,52 @@
+labels:
+  platform: linux/amd64
+
+when:
+  - event: [push, pull_request]
+
+steps:
+  - name: test
+    image: golang:1.27.5-trixie
+    commands:
+      - go test ./...
+
+  - name: anna-docker-build
+    image: woodpeckerci/plugin-docker-buildx:6.1.2
+    settings:
+      dry_run: true
+      registry: rg.fr-par.scw.cloud/iziplay
+      repo: rg.fr-par.scw.cloud/iziplay/anna
+      tags: ${CI_COMMIT_SHA}
+      dockerfile: Dockerfile
+    when:
+      - event: pull_request
+
+  - name: anna-docker-push
+    image: woodpeckerci/plugin-docker-buildx:6.1.2
+    settings:
+      registry: rg.fr-par.scw.cloud/iziplay
+      repo: rg.fr-par.scw.cloud/iziplay/anna
+      tags: ${CI_COMMIT_SHA}
+      dockerfile: Dockerfile
+      username:
+        from_secret: docker_username
+      password:
+        from_secret: docker_password
+    when:
+      - event: push
+        branch: main
+
+  # ci/update_chart_tag.py rewrites image.tag in the my-apps chart. It
+  # replaces the old drone-auto-pr plugin, which read Drone-specific
+  # environment variables and located the tag by value rather than by key.
+  - name: Update chart anna
+    image: python:3.15-alpine
+    environment:
+      GITHUB_OAUTH_TOKEN:
+        from_secret: github_token
+    commands:
+      - "python3 ci/update_chart_tag.py tag 'chore: update anna version'"
+    when:
+      - event: push
+        branch: main
+        status: success

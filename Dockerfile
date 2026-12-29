@@ -1,4 +1,4 @@
-FROM golang:1.25.7-trixie AS builder
+FROM golang:1.27.5-trixie AS builder
 
 # Copy dependencies source files
 RUN mkdir /data
