@@ -6,7 +6,7 @@ when:
 
 steps:
   - name: test
-    image: golang:1.25
+    image: golang:1.27.5-trixie
     commands:
       - go test ./...
 
